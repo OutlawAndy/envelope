@@ -1,0 +1,15 @@
+# ~/.config/envelope/config.yml
+
+# ── Your return address ────────────────────────────────────────────────────
+return_address:
+  name: Andy Smith
+  lines:
+    - 123 Main Street
+    - Springfield, IL 62701
+
+# ── Layout ────────────────────────────────────────────────────────────────
+# Envelope size: no10 (default) | a4dl | c5 | no9
+envelope_size: no10
+
+# Recipient address font size in pt (return address is always 8pt)
+font_size: 11

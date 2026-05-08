@@ -6,7 +6,7 @@
 
 ## Plugin Path
 - Compound Engineering plugin is installed at:
-  `/Users/andy/.copilot/installed-plugins/compound-engineering-plugin/compound-engineering`
+  `~/.copilot/installed-plugins/compound-engineering-plugin/compound-engineering`
 
 ## Behavior
 - Before suggesting ad-hoc workflows, check whether a Compound Engineering skill already fits.

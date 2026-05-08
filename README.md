@@ -1,8 +1,7 @@
 # envelope.rb
 
-Command-line envelope PDF generator. Pulls recipient info from Contacts or
-manual entry, merges it into a LaTeX template, and compiles a print-ready PDF.
-No GUI apps required.
+Command-line envelope PDF generator. Enter recipient info manually, merge it
+into a LaTeX template, and compile a print-ready PDF. No GUI apps required.
 
 ---
 
@@ -53,37 +52,30 @@ ln -s /path/to/envelope.rb /usr/local/bin/envelope
 
 ## Usage
 
-**Search Contacts by name:**
+**Enter recipient info:**
 
 ```sh
-envelope.rb "Jane Doe"
+envelope.rb
 ```
 
-Fuzzy-matches against Contacts. If multiple people or addresses match, you
-get a numbered pick-list in the terminal — no dialogs, no GUI.
-
-**Enter manually:**
-
-```sh
-envelope.rb --manual
-```
+Prompts for name and address interactively.
 
 **Save PDF to a specific path:**
 
 ```sh
-envelope.rb "Jane Doe" --output ~/Documents/jane_envelope.pdf
+envelope.rb --output ~/Documents/jane_envelope.pdf
 ```
 
 **Send straight to the printer:**
 
 ```sh
-envelope.rb "Jane Doe" --print
+envelope.rb --print
 ```
 
 This calls `lpr` with your default printer. To target a specific printer:
 
 ```sh
-envelope.rb "Jane Doe" --print && lpr -P "Printer Name" ~/Desktop/envelope.pdf
+envelope.rb --print && lpr -P "Printer Name" ~/Desktop/envelope.pdf
 ```
 
 ---

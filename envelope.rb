@@ -2,7 +2,6 @@
 # envelope.rb — Generate a print-ready envelope PDF from a LaTeX template.
 #
 # Usage:
-#   envelope.rb "John Smith"     # fuzzy-search Contacts
 #   envelope.rb --manual         # enter recipient info by hand
 #   envelope.rb --help
 
@@ -29,85 +28,7 @@ def load_config
   YAML.safe_load(File.read(CONFIG_PATH), symbolize_names: true)
 end
 
-# ---------------------------------------------------------------------------
-# Contacts
-# ---------------------------------------------------------------------------
-
-CONTACTS_SCRIPT = <<~APPLESCRIPT
-  set output to ""
-  tell application "Contacts"
-    set matches to every person whose name contains %QUERY%
-    repeat with p in matches
-      set pName to name of p
-      repeat with a in addresses of p
-        set lbl to label of a
-        set st to street of a
-        set ct to city of a
-        set sv to state of a
-        set zv to zip of a
-        set cv to country of a
-        if lbl is missing value then set lbl to ""
-        if st is missing value then set st to ""
-        if ct is missing value then set ct to ""
-        if sv is missing value then set sv to ""
-        if zv is missing value then set zv to ""
-        if cv is missing value then set cv to ""
-        set output to output & pName & "||" & lbl & "||" & st & "||" & ct & "||" & sv & "||" & zv & "||" & cv & "\n"
-      end repeat
-    end repeat
-  end tell
-  return output
-APPLESCRIPT
-
-Contact = Struct.new(:name, :label, :street, :city, :state, :zip, :country) do
-  def address_lines
-    lines = []
-    lines << street unless street.empty?
-    city_line = [city, state].reject(&:empty?).join(", ")
-    city_line += " #{zip}" unless zip.empty?
-    lines << city_line unless city_line.empty?
-    lines << country unless country.empty? || %w[US USA "United States"].include?(country)
-    lines
-  end
-
-  def display_label
-    label.empty? ? "(no label)" : label
-  end
-end
-
-def search_contacts(query)
-  # Escape single quotes in the query to avoid breaking the AppleScript string
-  safe_query = query.gsub("'", "'\\''")
-  script = CONTACTS_SCRIPT.sub("%QUERY%", "\"#{safe_query}\"")
-
-  raw = `osascript -e '#{script}' 2>/dev/null`.strip
-  if raw.empty?
-    abort "No contacts found matching \"#{query}\". Try a different name or use --manual."
-  end
-
-  raw.split("\n").map do |line|
-    parts = line.split("||", -1)
-    Contact.new(*parts.map(&:strip))
-  end
-end
-
-def pick_contact(query)
-  contacts = search_contacts(query)
-
-  if contacts.length == 1
-    return contacts.first
-  end
-
-  puts "\nFound #{contacts.length} matches:\n\n"
-  contacts.each_with_index do |c, i|
-    addr_preview = c.address_lines.join(", ")
-    puts "  #{i + 1}. #{c.name} [#{c.display_label}] — #{addr_preview}"
-  end
-  print "\nPick a number: "
-  idx = $stdin.gets.to_i - 1
-  abort "Invalid selection." unless contacts[idx]
-  contacts[idx]
-end
+Contact = Struct.new(:name, :label, :street, :city, :state, :zip, :country)
 
 # ---------------------------------------------------------------------------
 # Manual entry
@@ -186,8 +107,7 @@ end
 
 options = {}
 OptionParser.new do |opts|
-  opts.banner = "Usage: envelope.rb [name query] [options]"
-  opts.on("--manual", "Enter recipient info manually") { options[:manual] = true }
+  opts.banner = "Usage: envelope.rb [options]"
   opts.on("--print",  "Send to default printer instead of opening PDF") { options[:print] = true }
   opts.on("--output PATH", "Where to save the PDF (default: ~/Desktop/envelope.pdf)") do |p|
     options[:output] = p
@@ -197,10 +117,8 @@ end.parse!
 
 check_pdflatex!
 
-config   = load_config
-contact  = options[:manual] ? enter_manually : pick_contact(ARGV.join(" ").strip.tap { |q|
-  abort "Provide a name to search, or use --manual." if q.empty? && !options[:manual]
-})
+config  = load_config
+contact = enter_manually
 
 puts "\nRecipient: #{contact.name}"
 puts contact.address_lines.map { |l| "           #{l}" }.join("\n")

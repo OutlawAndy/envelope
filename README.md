@@ -52,13 +52,40 @@ ln -s /path/to/envelope.rb /usr/local/bin/envelope
 
 ## Usage
 
-**Enter recipient info:**
+**Enter recipient info interactively:**
 
 ```sh
 envelope.rb
 ```
 
-Prompts for name and address interactively.
+Prompts for name and address. Any field you supply as a flag is skipped.
+
+**Supply recipient via flags (no prompts):**
+
+```sh
+envelope.rb --name "Jane Doe" --street "123 Main St" --city Austin --state TX --zip 78701
+```
+
+**Supply recipient as JSON on stdin:**
+
+```sh
+echo '{"name":"Jane Doe","street":"123 Main St","city":"Austin","state":"TX","zip":"78701"}' \
+  | envelope.rb --json
+```
+
+**Supply recipient from a JSON file:**
+
+```sh
+envelope.rb --input ~/address.json
+```
+
+JSON schema: `name`, `street`, `city`, `state`, `zip` are required; `country` is optional.
+
+**Open the PDF after generating:**
+
+```sh
+envelope.rb --open
+```
 
 **Save PDF to a specific path:**
 
@@ -66,17 +93,47 @@ Prompts for name and address interactively.
 envelope.rb --output ~/Documents/jane_envelope.pdf
 ```
 
+`--output` alone writes the file with no other side effect (no auto-open).
+
 **Send straight to the printer:**
 
 ```sh
 envelope.rb --print
 ```
 
-This calls `lpr` with your default printer. To target a specific printer:
+This calls `lpr` with your default printer.
+
+**Suppress human-readable output:**
 
 ```sh
-envelope.rb --print && lpr -P "Printer Name" ~/Desktop/envelope.pdf
+envelope.rb --name "Jane Doe" ... --quiet
 ```
+
+**Emit a JSON result (for Automator / Shortcuts):**
+
+```sh
+envelope.rb --name "Jane Doe" ... --json-output
+# stdout: {"status":"ok","pdf":"/Users/andy/Desktop/envelope.pdf"}
+```
+
+On failure: `{"status":"error","message":"...","code":3}`
+
+**Use an alternate config file (e.g. a work return address):**
+
+```sh
+envelope.rb --config ~/work-envelope.yml --name "Jane Doe" ...
+```
+
+**Exit codes:**
+
+| Code | Meaning             |
+|------|---------------------|
+| 0    | Success             |
+| 1    | General error       |
+| 2    | pdflatex not found  |
+| 3    | Config error        |
+| 4    | PDF compile failed  |
+| 130  | Aborted (^C)        |
 
 ---
 
@@ -97,7 +154,18 @@ adjusting position is just changing the `(x, y)` arguments to `\begin{textblock*
 
 ---
 
-## First-run permissions
+## Using as a library
 
-macOS will prompt you to grant Terminal access to Contacts. Allow it.
-If you accidentally denied it: System Settings → Privacy & Security → Contacts.
+Another Ruby script can `require "envelope"` and call `Envelope.generate` directly without the CLI:
+
+```ruby
+require "/path/to/envelope"
+
+config    = Envelope::Config.load
+recipient = Envelope::Recipient.new(
+  name:      "Jane Doe",
+  street:    "123 Main St",
+  city_line: "Austin, TX 78701"
+)
+Envelope.generate(recipient: recipient, config: config, output: "/tmp/envelope.pdf")
+```

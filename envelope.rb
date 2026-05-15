@@ -2,8 +2,9 @@
 # envelope.rb — Generate a print-ready envelope PDF from a LaTeX template.
 #
 # Usage:
-#   envelope.rb "John Smith"     # fuzzy-search Contacts
-#   envelope.rb --manual         # enter recipient info by hand
+#   envelope.rb [options]
+#   envelope.rb --name "Jane Doe" --street "123 Main St" --city Austin --state TX --zip 78701
+#   echo '{"name":"Jane","street":"123 Main","city":"Austin","state":"TX","zip":"78701"}' | envelope.rb --json
 #   envelope.rb --help
 
 require "erb"
@@ -11,209 +12,335 @@ require "yaml"
 require "tmpdir"
 require "fileutils"
 require "optparse"
+require "json"
+require "open3"
 
-# ---------------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------------
+module Envelope
+  # ---------------------------------------------------------------------------
+  # Exit codes
+  # ---------------------------------------------------------------------------
 
-CONFIG_PATH = File.expand_path("~/.config/envelope/config.yml")
-TEMPLATE_PATH = File.expand_path("~/.config/envelope/template.tex.erb")
+  EXIT_OK                 = 0
+  EXIT_GENERAL            = 1
+  EXIT_MISSING_DEPENDENCY = 2
+  EXIT_CONFIG_ERROR       = 3
+  EXIT_COMPILE_FAILED     = 4
+  EXIT_ABORTED            = 130
 
-def load_config
-  unless File.exist?(CONFIG_PATH)
-    abort <<~MSG
-      No config found at #{CONFIG_PATH}.
-      Copy config.yml.example there and fill in your return address.
+  # ---------------------------------------------------------------------------
+  # Paths
+  # ---------------------------------------------------------------------------
+
+  CONFIG_PATH   = File.expand_path("~/.config/envelope/config.yml")
+  TEMPLATE_PATH = File.expand_path("~/.config/envelope/template.tex.erb")
+
+  # ---------------------------------------------------------------------------
+  # Errors
+  # ---------------------------------------------------------------------------
+
+  class ConfigError      < RuntimeError; end
+  class CompileError     < RuntimeError; end
+  class DependencyError  < RuntimeError; end
+  class InputError       < RuntimeError; end
+
+  # ---------------------------------------------------------------------------
+  # Config
+  # ---------------------------------------------------------------------------
+
+  class Config
+    attr_reader :return_address, :font_size, :envelope_size
+
+    def self.load(path = nil)
+      path ||= CONFIG_PATH
+      unless File.exist?(path)
+        raise ConfigError, "No config found at #{path}.\nCopy config.yml.example there and fill in your return address."
+      end
+      data = YAML.safe_load(File.read(path), symbolize_names: true)
+      raise ConfigError, "Missing required key: return_address" unless data.key?(:return_address)
+      new(data).freeze
+    end
+
+    def initialize(data)
+      @return_address = data[:return_address].freeze
+      @font_size      = data[:font_size] || 11
+      @envelope_size  = data[:envelope_size] || "no10"
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Recipient
+  # ---------------------------------------------------------------------------
+
+  class Recipient
+    attr_reader :name, :street, :city_line, :country
+
+    def initialize(name:, street:, city_line:, country: nil)
+      @name      = name
+      @street    = street
+      @city_line = city_line
+      @country   = country
+    end
+
+    def address_lines
+      [street, city_line, country].reject { |l| l.nil? || l.empty? }
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # EnvelopeRenderer
+  # ---------------------------------------------------------------------------
+
+  class EnvelopeRenderer
+    def render(recipient, config)
+      unless File.exist?(TEMPLATE_PATH)
+        raise ConfigError, "No template found at #{TEMPLATE_PATH}.\nCopy template.tex.erb there."
+      end
+
+      return_addr       = config.return_address
+      recipient_name    = recipient.name
+      recipient_address = recipient.address_lines
+      font_size         = config.font_size
+      envelope_size     = config.envelope_size
+
+      erb = ERB.new(File.read(TEMPLATE_PATH), trim_mode: "-")
+      erb.result(binding)
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # PDFCompiler
+  # ---------------------------------------------------------------------------
+
+  class PDFCompiler
+    def compile(tex_source, output_path)
+      Dir.mktmpdir("envelope") do |tmpdir|
+        tex_file = File.join(tmpdir, "envelope.tex")
+        File.write(tex_file, tex_source)
+
+        output, = Open3.capture2e(
+          "pdflatex", "-interaction=nonstopmode",
+          "-output-directory", tmpdir, tex_file
+        )
+
+        pdf = File.join(tmpdir, "envelope.pdf")
+        unless File.exist?(pdf)
+          $stderr.puts "\n--- pdflatex output ---\n#{output}\n-----------------------"
+          raise CompileError, "pdflatex failed. See output above."
+        end
+
+        FileUtils.cp(pdf, output_path)
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Library API
+  # ---------------------------------------------------------------------------
+
+  def self.generate(recipient:, config:, output:)
+    check_pdflatex!
+    tex = EnvelopeRenderer.new.render(recipient, config)
+    PDFCompiler.new.compile(tex, output)
+  end
+
+  # ---------------------------------------------------------------------------
+  # Helpers
+  # ---------------------------------------------------------------------------
+
+  def self.check_pdflatex!
+    return if system("which pdflatex > /dev/null 2>&1")
+    raise DependencyError, <<~MSG.chomp
+      pdflatex not found. Install BasicTeX (smaller) or MacTeX (full):
+        brew install --cask basictex    # ~100 MB
+        brew install --cask mactex      # ~4 GB, everything included
+      Then reload your shell and run:
+        sudo tlmgr update --self && sudo tlmgr install envlab geometry
     MSG
   end
-  YAML.safe_load(File.read(CONFIG_PATH), symbolize_names: true)
-end
 
-# ---------------------------------------------------------------------------
-# Contacts
-# ---------------------------------------------------------------------------
-
-CONTACTS_SCRIPT = <<~APPLESCRIPT
-  set output to ""
-  tell application "Contacts"
-    set matches to every person whose name contains %QUERY%
-    repeat with p in matches
-      set pName to name of p
-      repeat with a in addresses of p
-        set lbl to label of a
-        set st to street of a
-        set ct to city of a
-        set sv to state of a
-        set zv to zip of a
-        set cv to country of a
-        if lbl is missing value then set lbl to ""
-        if st is missing value then set st to ""
-        if ct is missing value then set ct to ""
-        if sv is missing value then set sv to ""
-        if zv is missing value then set zv to ""
-        if cv is missing value then set cv to ""
-        set output to output & pName & "||" & lbl & "||" & st & "||" & ct & "||" & sv & "||" & zv & "||" & cv & "\n"
-      end repeat
-    end repeat
-  end tell
-  return output
-APPLESCRIPT
-
-Contact = Struct.new(:name, :label, :street, :city, :state, :zip, :country) do
-  def address_lines
-    lines = []
-    lines << street unless street.empty?
-    city_line = [city, state].reject(&:empty?).join(", ")
-    city_line += " #{zip}" unless zip.empty?
-    lines << city_line unless city_line.empty?
-    lines << country unless country.empty? || %w[US USA "United States"].include?(country)
-    lines
+  def self.prompt(label, required: true)
+    loop do
+      print label
+      value = $stdin.gets
+      raise InputError, "Unexpected end of input (stdin closed)" unless value
+      value = value.chomp
+      return value unless value.empty?
+      return nil unless required
+      puts "  (required, cannot be blank)"
+    end
+  rescue Interrupt
+    puts "\nAborted."
+    exit(EXIT_ABORTED)
   end
 
-  def display_label
-    label.empty? ? "(no label)" : label
-  end
-end
-
-def search_contacts(query)
-  # Escape single quotes in the query to avoid breaking the AppleScript string
-  safe_query = query.gsub("'", "'\\''")
-  script = CONTACTS_SCRIPT.sub("%QUERY%", "\"#{safe_query}\"")
-
-  raw = `osascript -e '#{script}' 2>/dev/null`.strip
-  if raw.empty?
-    abort "No contacts found matching \"#{query}\". Try a different name or use --manual."
+  def self.say(msg, quiet:)
+    puts msg unless quiet
   end
 
-  raw.split("\n").map do |line|
-    parts = line.split("||", -1)
-    Contact.new(*parts.map(&:strip))
-  end
-end
-
-def pick_contact(query)
-  contacts = search_contacts(query)
-
-  if contacts.length == 1
-    return contacts.first
-  end
-
-  puts "\nFound #{contacts.length} matches:\n\n"
-  contacts.each_with_index do |c, i|
-    addr_preview = c.address_lines.join(", ")
-    puts "  #{i + 1}. #{c.name} [#{c.display_label}] — #{addr_preview}"
-  end
-  print "\nPick a number: "
-  idx = $stdin.gets.to_i - 1
-  abort "Invalid selection." unless contacts[idx]
-  contacts[idx]
-end
-
-# ---------------------------------------------------------------------------
-# Manual entry
-# ---------------------------------------------------------------------------
-
-def enter_manually
-  print "Recipient name:   "
-  name   = $stdin.gets.chomp
-  print "Street address:   "
-  street = $stdin.gets.chomp
-  print "City, State ZIP:  "
-  city_line = $stdin.gets.chomp
-  print "Country (blank for US): "
-  country = $stdin.gets.chomp
-
-  Contact.new(name, "", street, "", "", "", country).tap do |c|
-    # Store city_line raw — we'll use it directly in the template
-    c.define_singleton_method(:address_lines) do
-      lines = []
-      lines << street unless street.empty?
-      lines << city_line unless city_line.empty?
-      lines << country unless country.empty?
-      lines
+  def self.resolve_recipient(options)
+    if options[:json_input]
+      parse_json_recipient(options[:json_input])
+    else
+      prompt_recipient(options)
     end
   end
-end
 
-# ---------------------------------------------------------------------------
-# LaTeX compilation
-# ---------------------------------------------------------------------------
-
-def render_template(template_path, config, contact)
-  return_addr = config[:return_address] || {}
-  recipient_name    = contact.name
-  recipient_address = contact.address_lines
-
-  font_size = config[:font_size] || 11
-  envelope_size = config[:envelope_size] || "no10"
-
-  erb = ERB.new(File.read(template_path), trim_mode: "-")
-  erb.result(binding)
-end
-
-def compile_pdf(tex_source, output_path)
-  Dir.mktmpdir("envelope") do |tmpdir|
-    tex_file = File.join(tmpdir, "envelope.tex")
-    File.write(tex_file, tex_source)
-
-    cmd = "pdflatex -interaction=nonstopmode -output-directory #{tmpdir} #{tex_file}"
-    output = `#{cmd} 2>&1`
-
-    pdf = File.join(tmpdir, "envelope.pdf")
-    unless File.exist?(pdf)
-      puts "\n--- pdflatex output ---\n#{output}\n-----------------------"
-      abort "pdflatex failed. See output above."
+  def self.parse_json_recipient(raw)
+    begin
+      data = JSON.parse(raw)
+    rescue JSON::ParserError => e
+      raise InputError, "Invalid JSON: #{e.message}"
     end
 
-    FileUtils.cp(pdf, output_path)
-  end
-end
+    name   = data["name"]   or raise InputError, "Missing required field: name"
+    street = data["street"] or raise InputError, "Missing required field: street"
+    city   = data["city"]
+    state  = data["state"]
+    zip    = data["zip"]
 
-def check_pdflatex!
-  return if system("which pdflatex > /dev/null 2>&1")
-  abort <<~MSG
-    pdflatex not found. Install BasicTeX (smaller) or MacTeX (full):
-      brew install --cask basictex    # ~100 MB
-      brew install --cask mactex      # ~4 GB, everything included
-    Then reload your shell and run:
-      sudo tlmgr update --self && sudo tlmgr install envlab geometry
-  MSG
+    city_line = if city && state && zip
+      "#{city}, #{state} #{zip}".strip
+    elsif city || state || zip
+      raise InputError, "Provide all of city, state, and zip together, or omit all three."
+    else
+      raise InputError, "Missing required fields: city, state, zip"
+    end
+
+    Recipient.new(name: name, street: street, city_line: city_line, country: data["country"])
+  end
+
+  def self.prompt_recipient(options)
+    name   = options[:name]   || prompt("Recipient name:   ")
+    street = options[:street] || prompt("Street address:   ")
+
+    city  = options[:city]
+    state = options[:state]
+    zip   = options[:zip]
+
+    city_line = if city && state && zip
+      "#{city}, #{state} #{zip}".strip
+    elsif city || state || zip
+      raise InputError, "Provide all of --city, --state, and --zip together, or omit all three."
+    else
+      prompt("City, State ZIP:  ")
+    end
+
+    country = if options.key?(:country)
+      options[:country]
+    elsif $stdin.isatty
+      prompt("Country (blank for US): ", required: false)
+    end
+
+    Recipient.new(name: name, street: street, city_line: city_line, country: country)
+  end
+
+  private_class_method :parse_json_recipient, :prompt_recipient
 end
 
 # ---------------------------------------------------------------------------
-# Main
+# CLI
 # ---------------------------------------------------------------------------
 
-options = {}
-OptionParser.new do |opts|
-  opts.banner = "Usage: envelope.rb [name query] [options]"
-  opts.on("--manual", "Enter recipient info manually") { options[:manual] = true }
-  opts.on("--print",  "Send to default printer instead of opening PDF") { options[:print] = true }
-  opts.on("--output PATH", "Where to save the PDF (default: ~/Desktop/envelope.pdf)") do |p|
-    options[:output] = p
+if __FILE__ == $0
+  options = {}
+
+  OptionParser.new do |opts|
+    opts.banner = "Usage: envelope.rb [options]"
+
+    opts.separator ""
+    opts.separator "Recipient fields (any omitted field will be prompted interactively):"
+    opts.on("--name NAME",    "Recipient name")                                          { |v| options[:name]    = v }
+    opts.on("--street ADDR",  "Street address")                                          { |v| options[:street]  = v }
+    opts.on("--city CITY",    "City")                                                    { |v| options[:city]    = v }
+    opts.on("--state STATE",  "State abbreviation")                                      { |v| options[:state]   = v }
+    opts.on("--zip ZIP",      "ZIP code")                                                { |v| options[:zip]     = v }
+    opts.on("--country NAME", "Country (omit for US)")                                   { |v| options[:country] = v }
+
+    opts.separator ""
+    opts.separator "Input modes:"
+    opts.on("--json",         "Read recipient JSON from stdin (suppresses prompts)")     { options[:json_stdin] = true }
+    opts.on("--input PATH",   "Read recipient JSON from file (suppresses prompts)")      { |v| options[:input]  = v }
+
+    opts.separator ""
+    opts.separator "Output control:"
+    opts.on("--output PATH",  "Where to save the PDF (default: ~/Desktop/envelope.pdf)") { |v| options[:output] = v }
+    opts.on("--open",         "Open the PDF after generating")                           { options[:open]  = true }
+    opts.on("--print",        "Send to default printer instead of opening PDF")          { options[:print] = true }
+    opts.on("--quiet",        "Suppress human-readable output")                          { options[:quiet] = true }
+    opts.on("--json-output",  "Emit a JSON result on stdout")                            { options[:json_output] = true }
+
+    opts.separator ""
+    opts.separator "Config:"
+    opts.on("--config PATH",  "Use alternate config file")                               { |v| options[:config] = v }
+
+    opts.on("--help", "Show this help") { puts opts; exit }
+  end.parse!
+
+  emit_error = ->(msg, code) {
+    if options[:json_output]
+      puts JSON.generate(status: "error", message: msg, code: code)
+    else
+      $stderr.puts msg
+    end
+  }
+
+  begin
+    if options[:input] && options[:json_stdin]
+      emit_error.("--input and --json are mutually exclusive.", Envelope::EXIT_GENERAL)
+      exit(Envelope::EXIT_GENERAL)
+    end
+
+    if options[:input]
+      path = File.expand_path(options[:input])
+      raise Envelope::InputError, "No file found at #{path}" unless File.exist?(path)
+      options[:json_input] = File.read(path)
+    elsif options[:json_stdin]
+      options[:json_input] = $stdin.read
+    end
+
+    quiet = options[:quiet] || options[:json_output]
+
+    Envelope.check_pdflatex!
+
+    config    = Envelope::Config.load(options[:config])
+    recipient = Envelope.resolve_recipient(options)
+
+    Envelope.say("\nRecipient: #{recipient.name}", quiet: quiet)
+    recipient.address_lines.each { |l| Envelope.say("           #{l}", quiet: quiet) }
+
+    output_path = options[:output] || File.expand_path("~/Desktop/envelope.pdf")
+    Envelope.generate(recipient: recipient, config: config, output: output_path)
+
+    Envelope.say("\nPDF saved to #{output_path}", quiet: quiet)
+
+    if options[:open]
+      system("open", output_path)
+    elsif options[:print]
+      system("lpr", output_path)
+      Envelope.say("Sent to default printer.", quiet: quiet)
+    end
+
+    puts JSON.generate(status: "ok", pdf: output_path) if options[:json_output]
+    exit(Envelope::EXIT_OK)
+
+  rescue Envelope::DependencyError => e
+    emit_error.(e.message, Envelope::EXIT_MISSING_DEPENDENCY)
+    exit(Envelope::EXIT_MISSING_DEPENDENCY)
+
+  rescue Envelope::ConfigError => e
+    emit_error.(e.message, Envelope::EXIT_CONFIG_ERROR)
+    exit(Envelope::EXIT_CONFIG_ERROR)
+
+  rescue Envelope::CompileError => e
+    emit_error.(e.message, Envelope::EXIT_COMPILE_FAILED)
+    exit(Envelope::EXIT_COMPILE_FAILED)
+
+  rescue Envelope::InputError => e
+    emit_error.(e.message, Envelope::EXIT_GENERAL)
+    exit(Envelope::EXIT_GENERAL)
+
+  rescue => e
+    emit_error.("Error: #{e.message}", Envelope::EXIT_GENERAL)
+    exit(Envelope::EXIT_GENERAL)
   end
-  opts.on("--help", "Show this help") { puts opts; exit }
-end.parse!
-
-check_pdflatex!
-
-config   = load_config
-contact  = options[:manual] ? enter_manually : pick_contact(ARGV.join(" ").strip.tap { |q|
-  abort "Provide a name to search, or use --manual." if q.empty? && !options[:manual]
-})
-
-puts "\nRecipient: #{contact.name}"
-puts contact.address_lines.map { |l| "           #{l}" }.join("\n")
-
-tex = render_template(TEMPLATE_PATH, config, contact)
-
-output_path = options[:output] || File.expand_path("~/Desktop/envelope.pdf")
-compile_pdf(tex, output_path)
-puts "\nPDF saved to #{output_path}"
-
-if options[:print]
-  system("lpr #{output_path}")
-  puts "Sent to default printer."
-else
-  system("open #{output_path}")
 end
